@@ -1,0 +1,15 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+uploads/
+outputs/
+*.pdf
+*.xlsx
+*.xls
+*.docx

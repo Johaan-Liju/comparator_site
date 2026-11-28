@@ -1,0 +1,12 @@
+# Customer documents and generated sheets must never be committed
+*.pdf
+*.xlsx
+*.xls
+*.docx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
