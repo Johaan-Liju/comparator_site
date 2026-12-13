@@ -95,7 +95,7 @@ The included `Dockerfile` packages the app with Tesseract and a production serve
 4. **Settings → Networking → Generate Domain**. Share the `https://….up.railway.app` link and the password with the office.
 5. Optional but recommended: **Settings → Healthcheck Path** = `/login`. A broken deploy is then rejected and the previous version keeps running.
 
-Plan: **Hobby** keeps the app always on. The **Free** plan has 512 MB of memory (enough for normal sets of quotes, not for several long policy documents in one upload) and sleeps when idle, so the first visit afterwards can fail or be slow.
+Plan: the **Free** plan works. Also add the variable `WEB_CONCURRENCY` = `1`: it runs one server process, which keeps even the largest uploads (several long policy documents) inside Free's 512 MB. Two uploads at the same moment then take turns. Free sleeps after a few idle minutes, so the first visit afterwards can fail or be slow; refreshing fixes it. **Hobby** ($5/month) stays always on; there you can leave `WEB_CONCURRENCY` out.
 
 Do not use Vercel for this app: it has no Tesseract (scanned PDFs such as most ICICI quotes fail) and caps uploads at 4.5 MB.
 
