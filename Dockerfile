@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# Pinned (with requirements.txt) to the versions the extraction was checked
+# against: a new Debian or Tesseract can read scanned PDFs differently.
+FROM python:3.12.16-slim-trixie
 
 # Tesseract reads scanned (image-only) PDFs and photos of quotes.
 RUN apt-get update \

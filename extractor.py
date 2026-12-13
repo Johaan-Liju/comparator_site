@@ -4,7 +4,10 @@ Add-on detection uses canonical term lists provided by domain expert.
 """
 
 import re
+import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 import pdfplumber
 import fitz  # PyMuPDF
 
@@ -177,6 +180,7 @@ ADDON_TERMS: dict[str, list[str]] = {
         "personal effects",                                      # Oriental Insurance
         "personal items cover", "loss of personal belongings",
         "loss to personal belongings",                           # Go Digit
+        "loss to personal",                                      # Go Digit, "Belongings" wraps to next line
         "loss of personal", "belongings cover",
         "smart baggage",                                         # Royal Sundaram
         "loss of baggage",                                       # Royal Sundaram
@@ -491,7 +495,9 @@ def _terms_to_pattern(terms: list[str]) -> re.Pattern:
 
     parts = []
     for t in all_terms:
-        escaped = re.escape(t)
+        # Words may be split across lines ("Personal" / "Belongings") or joined
+        # by a dash ("PA - Owner Driver"), so allow any of those between words.
+        escaped = re.escape(t).replace(r"\ ", r"[\s\-–:]+")
         left  = r"\b" if t and re.match(r"\w", t[0])  else ""
         right = r"\b" if t and re.match(r"\w", t[-1]) else ""
         parts.append(left + escaped + right)
@@ -524,7 +530,6 @@ _ADDON_SIGNAL = re.compile(
 # install path is detected automatically; set TESSERACT_CMD env var to override.
 
 import os as _os
-import io as _io
 
 def _find_tesseract() -> str | None:
     """Return the tesseract executable path, or None if not found."""
@@ -539,6 +544,29 @@ def _find_tesseract() -> str | None:
 
 
 _TESSERACT_CMD = _find_tesseract()
+
+# Tesseract starts a thread per CPU it can see. A hosted container sees all the
+# host's cores but may get 1 CPU, and the threads then wait on each other: 87s
+# instead of 2s for one page. Pages already OCR in parallel, so one thread each.
+_os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+
+def _usable_cpus() -> int:
+    """CPUs this process may really use. In a container os.cpu_count() counts all the
+    host's cores, but the hosting plan may allow only one (its cgroup CPU quota)."""
+    # shortcut: reads cgroup v2 only; on a cgroup v1 host this falls back to cpu_count().
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            return max(1, int(quota) // int(period))
+    except (OSError, ValueError):
+        pass
+    return _os.cpu_count() or 1
+
+
+# Pages OCR'd at once. More than the CPUs only adds memory (one Tesseract process
+# each), which on a small plan gets the worker killed.
+_OCR_WORKERS = min(4, _usable_cpus())
 
 
 def _ocr_pdf(path: str) -> tuple[str, list[str]]:
@@ -555,22 +583,24 @@ def _ocr_pdf(path: str) -> tuple[str, list[str]]:
     if _TESSERACT_CMD:
         pytesseract.pytesseract.tesseract_cmd = _TESSERACT_CMD
 
-    doc = fitz.open(path)
+    def ocr(img):
+        return _normalize_text(pytesseract.image_to_string(img, lang="eng", config="--oem 3 --psm 6"))
+
+    # Each Tesseract call is its own process, so pages OCR in parallel threads.
+    # PyMuPDF is not thread-safe, so pages are rendered here, one batch at a
+    # time, keeping only a few full-size page images in memory.
+    workers = _OCR_WORKERS
+    mat = fitz.Matrix(300 / 72, 300 / 72)  # 300 DPI gives good accuracy without being too slow
     page_texts: list[str] = []
-    all_lines:  list[str] = []
+    with fitz.open(path) as doc, ThreadPoolExecutor(workers) as pool:
+        for start in range(0, doc.page_count, workers):
+            imgs = []
+            for i in range(start, min(start + workers, doc.page_count)):
+                pix = doc[i].get_pixmap(matrix=mat, colorspace=fitz.csGRAY)
+                imgs.append(Image.frombytes("L", (pix.width, pix.height), pix.samples))
+            page_texts += pool.map(ocr, imgs)
 
-    for page in doc:
-        # 300 DPI gives good accuracy without being too slow
-        mat = fitz.Matrix(300 / 72, 300 / 72)
-        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY)
-        img = Image.open(_io.BytesIO(pix.tobytes("png")))
-        raw = pytesseract.image_to_string(img, lang="eng",
-                                          config="--oem 3 --psm 6")
-        text = _normalize_text(raw)
-        page_texts.append(text)
-        all_lines.extend(ln.strip() for ln in text.splitlines() if ln.strip())
-
-    doc.close()
+    all_lines = [ln.strip() for text in page_texts for ln in text.splitlines() if ln.strip()]
     return "\n".join(page_texts), all_lines
 
 
@@ -622,9 +652,8 @@ def _text_is_sparse(text: str, lines: list[str], num_pages: int) -> bool:
 
 def _normalize_text(text: str) -> str:
     """Remove soft hyphens and normalize non-breaking spaces."""
-    text = text.replace("­", "")   # soft hyphen
-    text = text.replace(" ", " ")  # non-breaking space
-    text = text.replace("\xa0", " ")
+    text = text.replace("\u00ad", "")  # soft hyphen
+    text = text.replace("\xa0", " ")    # non-breaking space
     return text
 
 
@@ -658,25 +687,52 @@ def _pymupdf_lines(path: str) -> tuple[str, list[str]]:
     return "\n".join(full_pages), all_lines
 
 
-def _plumber_tables(path: str) -> list[list[str]]:
-    rows = []
-    with pdfplumber.open(path) as pdf:
-        for page in pdf.pages:
-            for table in page.extract_tables():
-                for row in table:
-                    if row:
-                        rows.append([_normalize_text(str(c or "")).strip() for c in row])
-    return rows
-
-
-def _plumber_text(path: str) -> str:
-    parts = []
+def _plumber_extract(path: str) -> tuple[str, list[list[list[str]]]]:
+    """Layout text, and every table on every page (each its own list of rows).
+    One pass on purpose: parsing a page is most of pdfplumber's cost, and text
+    and tables reuse the same parsed page."""
+    parts, tables = [], []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
             t = page.extract_text(layout=True, x_tolerance=3, y_tolerance=3)
             if t:
                 parts.append(_normalize_text(t))
-    return "\n".join(parts)
+            for table in page.extract_tables():
+                rows = [[_normalize_text(str(c or "")).strip() for c in row] for row in table if row]
+                if rows:
+                    tables.append(rows)
+            # Free the parsed page now: pdfplumber otherwise keeps every page until
+            # the end, and a long policy schedule then needs ~500 MB.
+            page.close()
+    return "\n".join(parts), tables
+
+
+def _plumber_readable_copy(path: str) -> tuple[str | None, str | None]:
+    """pdfplumber is stricter than PyMuPDF. Bajaj's portal, for one, emits PDFs
+    with blank lines before the %PDF header, which pdfplumber rejects outright
+    ("No /Root object"). Return (path pdfplumber can read, temp file to delete):
+    the original if it opens, else a copy re-saved by PyMuPDF, else (None, None)."""
+    try:
+        with pdfplumber.open(path) as pdf:
+            len(pdf.pages)
+        return path, None
+    except Exception:
+        pass
+    fd, tmp = tempfile.mkstemp(suffix=".pdf")
+    _os.close(fd)
+    try:
+        doc = fitz.open(path)
+        doc.save(tmp, garbage=3, deflate=True)
+        doc.close()
+        with pdfplumber.open(tmp) as pdf:
+            len(pdf.pages)
+        return tmp, tmp
+    except Exception:
+        try:
+            _os.remove(tmp)
+        except OSError:
+            pass
+        return None, None
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────────
@@ -708,11 +764,20 @@ _MONTH_PAT = (
 )
 _DATE_NUMERIC  = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})\b")
 _DATE_WORD_MDY = re.compile(rf"\b({_MONTH_PAT})\s+(\d{{1,2}})[,\s]+(\d{{4}})\b", re.I)
-_DATE_WORD_DMY = re.compile(rf"\b(\d{{1,2}})\s+({_MONTH_PAT})[,.\s]+(\d{{4}})\b", re.I)
+# Also dash-separated: GoDigit "07-Dec-2024", Bajaj "22-November-2019"
+_DATE_WORD_DMY = re.compile(rf"\b(\d{{1,2}})[\s\-]+({_MONTH_PAT})[,.\s\-]+(\d{{4}})\b", re.I)
+
+
+_DATE_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:T|\b)")
 
 
 def _parse_date_str(s: str) -> str | None:
     """Return the first date found in *s* as DD/MM/YYYY, or None."""
+    # SBI: "Policy Period : 2026-06-11T00:00:00 to 2027-06-10T23:59:59"
+    m = _DATE_ISO.search(s)
+    if m:
+        y, mo, d = m.groups()
+        return f"{d}/{mo}/{y}"
     m = _DATE_NUMERIC.search(s)
     if m:
         d, mo, y = m.groups()
@@ -783,15 +848,30 @@ def _kv_lookup(kv: dict[str, str], *keys: str) -> str | None:
 # ─── field extractors ─────────────────────────────────────────────────────────
 
 def _detect_insurer(text: str) -> str:
+    # Quotes and policies also name the *previous* insurer ("Previous Insurer: TATA
+    # AIG"), so the first catalogue entry found is not the issuer. The issuer is named
+    # most often (header, footer, T&C); ties go to the earliest mention.
     t = text.lower()
+    found = {}
     for name, patterns in KNOWN_INSURERS:
-        if any(re.search(p, t) for p in patterns):
-            return name
-    return "N/A"
+        starts = {m.start() for p in patterns for m in re.finditer(p, t)}  # set: overlapping patterns count once
+        if starts:
+            found[name] = (len(starts), -min(starts))
+    return max(found, key=found.get) if found else "N/A"
 
 
 def _detect_plan_coverage(text: str) -> str:
     t = text.lower()
+    # Checked first: OD-only documents still mention "package policy" in
+    # boilerplate (GoDigit voluntary-deductible text), so a comprehensive match
+    # alone is not proof. These phrases only appear on stand-alone OD covers.
+    if re.search(
+        r"stand[\s\-]*alone\s+own\s+damage|stand[\s\-]*alone\s+od\b|\bsaod\b"
+        r"|own\s+damage\s+only|\bod\s+only\b"
+        r"|1\s*years?\s*od\s*\+\s*0\s*years?\b",          # ICICI: "Tenure 1 year OD + 0 year TP"
+        t,
+    ):
+        return "Own Damage Only"
     if re.search(r"\bcomprehensive\b|\bpackage\s+policy\b|\bod\s*\+\s*tp\b", t):
         return "Comprehensive (Own Damage + Third Party Liability)"
     if re.search(
@@ -807,7 +887,10 @@ def _detect_plan_coverage(text: str) -> str:
     return "N/A"
 
 
-_VEH_REG = re.compile(r"\b([A-Z]{2}[\s\-]?\d{2}[\s\-]?[A-Z]{1,3}[\s\-]?\d{1,4})\b")
+# Prefix must be a real state/UT code, else dates like "ON 01-OCT-2022" pass as a registration.
+_STATE_CODES = ("AN|AP|AR|AS|BR|CG|CH|DD|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ"
+                "|NL|OD|OR|PB|PY|RJ|SK|TN|TR|TS|UA|UK|UP|WB")
+_VEH_REG = re.compile(rf"\b((?:{_STATE_CODES})[\s\-]?\d{{2}}[\s\-]?[A-Z]{{1,3}}[\s\-]?\d{{1,4}})\b")
 _CIN     = re.compile(r"\b[A-Z]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}\b")
 
 
@@ -829,36 +912,6 @@ def _find_registration(full_text: str, kv: dict[str, str]) -> str:
         m = _VEH_REG.search(line)
         if m:
             return _clean(m.group(1))
-    return "N/A"
-
-
-def _find_expiry(full_text: str, kv: dict[str, str], lines: list[str]) -> str:
-    # Policy end dates searched before quote-validity dates to avoid returning
-    # the quote's validity window instead of the actual policy end date.
-    val = _kv_lookup(kv,
-        "policyexpirydate", "expirydate", "policyexpiringdate",
-        "policyenddate", "dateofexpiry", "policyto",
-        "equotevalidupto", "renewaldate",
-        "quotevalidtill", "validupto", "validtill", "validuntil",
-    )
-    if val:
-        d = _parse_date_str(val)
-        if d:
-            return d
-
-    for line in lines:
-        if re.search(r"policy\s+period|period\s+of\s+insurance|validity|expires", line, re.I):
-            d = _parse_date_str(line)
-            if d:
-                return d
-            # fall through to window search below
-
-    for i, line in enumerate(lines):
-        if re.search(r"expir|valid\s+(?:till|upto|until)|end\s+date|policy\s+end", line, re.I):
-            snippet = " ".join(lines[i:i+3])
-            d = _parse_date_str(snippet)
-            if d:
-                return d
     return "N/A"
 
 
@@ -907,6 +960,280 @@ def _find_amount(
                         nums = _nums(rest)
                         if nums:
                             return nums[0]
+    return None
+
+
+# ─── layout-aware lookups ─────────────────────────────────────────────────────
+# Many quotes print a row of labels with the values in the row underneath
+# (Tata vehicle details, SBI vehicle + premium summary, Bajaj vehicle block).
+# Line-by-line reading separates labels from values, so read the tables too.
+
+def _header_row_pairs(tables: list[list[list[str]]]) -> list[tuple[str, str]]:
+    pairs = []
+    for tbl in tables:
+        for r in range(len(tbl) - 1):
+            head, vals = tbl[r], tbl[r + 1]
+            labels = [(i, c) for i, c in enumerate(head)
+                      if c and re.search(r"[A-Za-z]{3}", c) and not re.search(r"\d{4}", c)]
+            if len(labels) < 2:
+                continue
+            for i, lab in labels:
+                if i < len(vals) and vals[i] and _norm(vals[i]) != _norm(lab):
+                    pairs.append((_clean(lab), _clean(vals[i])))
+    return pairs
+
+
+def _pair_lookup(pairs: list[tuple[str, str]], pattern: str, valid=None) -> str | None:
+    rx = re.compile(pattern, re.I)
+    for lab, val in pairs:
+        if rx.search(lab) and (valid is None or valid(val)):
+            return val
+    return None
+
+
+def _next_line_value(lines: list[str], label_pattern: str) -> str | None:
+    """Value printed on the line after a line holding only its label
+    (GoDigit: "Make" ⏎ "BMW", Bajaj: "Customer Name" ⏎ "VIVIAN PHILIP LEWIS")."""
+    rx = re.compile(label_pattern, re.I)
+    for i, line in enumerate(lines[:-1]):
+        if rx.fullmatch(line.strip()):
+            # A wrapped label ("Model/Vehicle Variant (Sub-" ⏎ "Type)") ends on the next line.
+            j = i + 2 if line.count("(") > line.count(")") else i + 1
+            return _clean(lines[j]) if j < len(lines) else None
+    return None
+
+
+_MODEL_REJECT = re.compile(
+    r"insurance|agent|details|fuel|engine|chass?is|hire|reward|trailer|registration|\bno\.?\s*$"
+    r"|\bidv\b|premium|cubic|seating|address|location|\byear\b|\bmodel\b|\bmake\b"
+    r"|cng|lpg|electrical|^\W*no\W*$|^[\d\W]+$",
+    re.I,
+)
+
+
+def _valid_model(s: str | None) -> bool:
+    if not s:
+        return False
+    s = _clean(s)
+    return (2 <= len(s) <= 80 and re.search(r"[A-Za-z]{2}", s) is not None
+            and not _MODEL_REJECT.search(s) and _detect_insurer(s) == "N/A")
+
+
+def _find_vehicle_model(pairs, kv, lines) -> str:
+    make = model = variant = None
+    # 1. header-row tables (Tata "Make, Model & Variant"; SBI MAKE / MODEL)
+    make = _pair_lookup(pairs, r"^(?:vehicle\s+)?make$|^manufacturer$", _valid_model)
+    model = _pair_lookup(pairs, r"model", _valid_model)
+    variant = _pair_lookup(pairs, r"variant|sub[\s\-]*type", _valid_model)
+    # 2. label line followed by its value (GoDigit)
+    make = make or _next_line_value(lines, r"(?:vehicle\s+)?make")
+    model = model or _next_line_value(lines, r"model\s*/?\s*vehicle\s+variant.*|(?:vehicle\s+)?model")
+    # 3. ICICI (OCR merges two columns): "Manufacturer - BMW X3 XDRIVE Insured declared ..."
+    if not model:
+        for i, line in enumerate(lines):
+            m = re.match(r"manufacturer\s*[-:]?\s*(.+?)(?:\s+insured\s+declared.*)?$", line.strip(), re.I)
+            if m:
+                model = m.group(1)
+                if i + 1 < len(lines):
+                    m2 = re.match(r"model\s+(.+?)(?:\s+value\s*\(idv\).*)?$", lines[i + 1].strip(), re.I)
+                    if m2:
+                        model = f"{model} {m2.group(1)}"
+                break
+    make = make if _valid_model(make) else None
+    model = model if _valid_model(model) else None
+    variant = variant if _valid_model(variant) else None
+    if model:
+        if variant and variant.lower() != model.lower():
+            if variant.lower().startswith(model.split()[0].lower()):
+                model = variant                       # Bajaj: "X3 Series" + "X3 xDrive 20d"
+            elif variant.lower() not in model.lower():
+                model = f"{model} {variant}"
+        if make and make.lower() not in model.lower():
+            model = f"{make} {model}"
+        return _clean(model)
+    # 4. older generic key/value lookup, validated
+    val = _kv_lookup(kv,
+        "manufacturemodel", "makemodel", "makemodelvariant", "vehiclemodel", "makeofvehicle",
+        "vehiclemakemodel", "modeldescription", "vehicledescription", "carmake", "carmodel",
+    )
+    if _valid_model(val):
+        return _clean(re.sub(r"^[^\w]+", "", val))
+    return _clean(make) if make else "N/A"
+
+
+_NAME_REJECT = re.compile(
+    r"clause|photograph|required|address|details|insurance|insurer|policy|premium"
+    r"|broking|broker|\bsir\b|madam|customer|vehicle|number|signature|agent"
+    r"|intermediary|\bdate\b|\bname\b|valid|quote|thank",
+    re.I,
+)
+
+
+def _valid_name(s: str | None) -> bool:
+    if not s or s == "N/A":
+        return False
+    s = _clean(s)
+    return (3 <= len(s) <= 60 and not re.search(r"[^A-Za-z .&'\-]", s)
+            and len(s.split()) <= 7 and not _NAME_REJECT.search(s)
+            and _detect_insurer(s) == "N/A")
+
+
+def _tidy_name(s: str) -> str:
+    s = re.sub(r"^(?:mr|mrs|ms|miss|dr|m/s)\.?\s*", "", _clean(s), flags=re.I)
+    return _clean(s)
+
+
+def _find_insured_name(kv, pairs, lines, full_text) -> str:
+    label = r"(?:customer|client|insured|proposer|policy\s*holder)(?:'?s)?\s*(?:full\s+)?name\s*:?"
+    candidates = [
+        _kv_lookup(kv,
+            "clientname", "nameofinsured", "insuredname", "policyholder", "proposername",
+            "nameofpolicyholder", "customersname", "customername", "nameoftheinsured",
+            "namedinsured", "policyownername", "nameofproposer", "proposedinsured",
+            "applicantname", "insuredfirstname", "customersfullname"),
+        _next_line_value(lines, label),
+        _pair_lookup(pairs, label, _valid_name),
+    ]
+    # GoDigit greets the customer: "Hi VIVIAN PHILIP LEWIS"
+    for line in lines:
+        m = re.match(r"hi[,\s]+([A-Za-z][A-Za-z .&'\-]{2,59})$", line.strip(), re.I)
+        if m:
+            candidates.append(m.group(1))
+            break
+    m = re.search(r"\bDear\s+(?:Mr\.?|Mrs\.?|Ms\.?|Dr\.?)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,3})", full_text)
+    if m:
+        candidates.append(m.group(1))
+    for c in candidates:
+        if c:
+            c = _tidy_name(re.sub(r"\s+\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}.*", "", c))
+            if _valid_name(c):
+                return c
+    return "N/A"
+
+
+def _to_date(s: str | None) -> date | None:
+    d = _parse_date_str(s or "")
+    if not d:
+        return None
+    try:
+        dd, mm, yy = (int(x) for x in d.split("/"))
+        return date(yy, mm, dd)
+    except ValueError:
+        return None
+
+
+def _first_date_after(lines: list[str], pattern: str, window: int = 4) -> date | None:
+    rx = re.compile(pattern, re.I)
+    for i, line in enumerate(lines):
+        m = rx.search(line)
+        if m:
+            d = _to_date(" ".join([line[m.end():]] + lines[i + 1:i + window]))
+            if d:
+                return d
+    return None
+
+
+def _find_expiring_date(full_text: str, lines: list[str]) -> str:
+    """Expiry date of the customer's CURRENT policy.
+
+    Quotes describe the NEW policy, so its start date minus one day is the
+    current policy's expiry (ICICI "Policy Start Date 07/12/2024" → 06/12/2024).
+    A policy document's own end date is the expiry."""
+    fmt = lambda d: d.strftime("%d/%m/%Y")
+    explicit = _first_date_after(lines,
+        r"(?:previous|prev\.?|existing|current|old)\s+policy\s+(?:expiry|end|expiring|to)\s*(?:date)?")
+    if explicit:
+        return fmt(explicit)
+    is_quote = re.search(r"\bquot(?:e|ation)", full_text[:3000], re.I) is not None
+    start_pats = [r"policy\s+start\s+date", r"inception\s+date", r"risk\s+start\s+date",
+                  r"period\s+for\s+own\s+damage\s+cover", r"period\s+for\s+third\s+party",
+                  r"policy\s+period", r"period\s+of\s+insurance", r"cover\s+start\s+date"]
+    end_pats = [r"policy\s+end\s+date", r"policy\s+expiry\s+date", r"\bexpiry\s+date",
+                r"policy\s+to\s+date", r"period\s+of\s+insurance.*?\bto\b", r"policy\s+period.*?\bto\b"]
+    if is_quote:
+        for pat in start_pats:
+            d = _first_date_after(lines, pat)
+            if d:
+                return fmt(d - timedelta(days=1))
+        # Labels can sit far from their values (GoDigit prints the period dates
+        # in a separate block), but a policy period is unmistakable: a start
+        # date followed later by the same date next year minus one day.
+        seen = [d for d in (_to_date(l) for l in lines) if d]
+        for i, start in enumerate(seen):
+            try:
+                end = start.replace(year=start.year + 1) - timedelta(days=1)
+            except ValueError:
+                end = start.replace(year=start.year + 1, day=28)
+            if end in seen[i + 1:]:
+                return fmt(start - timedelta(days=1))
+        for pat in end_pats:
+            d = _first_date_after(lines, pat)
+            if d:
+                try:
+                    return fmt(d.replace(year=d.year - 1))
+                except ValueError:                         # 29 Feb
+                    return fmt(d.replace(year=d.year - 1, day=28))
+    else:
+        for pat in end_pats:
+            d = _first_date_after(lines, pat)
+            if d:
+                return fmt(d)
+    return "N/A"
+
+
+_LABEL_LINE = re.compile(r"[A-Za-z]{3,}")
+_CURRENCY_TOKENS = re.compile(r"rs\.?|inr|₹|\(`\)|`|\(\s*\)", re.I)
+
+
+def _find_premium(lines, plumber_lines, table_rows, pairs,
+                  primary_patterns, fallback_patterns, min_value=1000.0):
+    """Like _find_amount, but checks the most reliable layouts first:
+    1. label and amount on the same line (pdfplumber keeps GoDigit's
+       "Final Premium (`) 102181.18" together; PyMuPDF splits it),
+    2. label in a table header row with the amount underneath (SBI),
+    3. label cell followed by amount cells in a table row,
+    4. amount on the next few lines, stopping at the next label. Without the
+       stop, Tata's "Total Premium" section heading picked up the pre-GST
+       "NET PREMIUM" printed beneath it."""
+    number_re = re.compile(r"[\d,]+(?:\.\d{1,2})?")
+
+    def nums(text):
+        out = []
+        for n in number_re.findall(_CURRENCY_TOKENS.sub(" ", text)):
+            v = _parse_number(n)
+            if v and v >= min_value:
+                out.append(v)
+        return out
+
+    for pat_list in (primary_patterns, fallback_patterns):
+        for pat in pat_list:
+            rx = re.compile(pat, re.I)
+            for src in (plumber_lines, lines):
+                for line in src:
+                    m = rx.search(line)
+                    if m:
+                        found = nums(line[m.end():])
+                        if found:
+                            return found[0]
+            for lab, val in pairs:
+                if rx.search(lab):
+                    found = nums(val)
+                    if found:
+                        return found[0]
+            for row in table_rows:
+                for ci, cell in enumerate(row):
+                    if rx.search(cell):
+                        found = nums(" ".join(row[ci + 1:]))
+                        if found:
+                            return found[0]
+            for i, line in enumerate(lines):
+                if rx.search(line):
+                    for nxt in lines[i + 1:i + 4]:
+                        if _LABEL_LINE.search(_CURRENCY_TOKENS.sub(" ", nxt)):
+                            break
+                        found = nums(nxt)
+                        if found:
+                            return found[0]
     return None
 
 
@@ -1033,33 +1360,41 @@ _BAJAJ_TOPUP_LINE = re.compile(
 
 
 def _apply_bajaj_plan_addons(plan_name: str, full_text: str, addons: dict[str, str]) -> None:
-    """Set add-ons to Yes based on Bajaj plan name + any selected top-up covers."""
-    plan_lower = plan_name.lower().strip()
+    """Set add-ons from Bajaj's "Plan Name" line, which names the chosen package
+    and any chosen top-up covers, before or after it:
+        "Consumable Expeness ,Drive Assure Welcome ,"
+        "Drive Assure Economy Plus and Consumable Expeness"
+    The "Top up Covers Details:" block further down is the same catalogue on
+    every Bajaj quote, so it must not count as chosen covers."""
+    # "DRIVE ASSURE - ECONOMY" and "Drive Assure Economy" are the same package
+    plan_lower = re.sub(r"[^a-z0-9+]+", " ", plan_name.lower()).strip()
 
     for key, addon_list in _BAJAJ_PLAN_ADDONS:
         if key in plan_lower:
             for addon in addon_list:
                 addons[addon] = "Yes"
-            # Also scan the portion of the plan string after the key for inline
-            # extra cover names (e.g. "Drive Assure Economy Plus and Consumable Expeness")
-            remainder = plan_lower[plan_lower.find(key) + len(key):]
-            for fragment, addon in _BAJAJ_TOPUP_MAP:
-                if fragment in remainder:
-                    addons[addon] = "Yes"
             break
+    for fragment, addon in _BAJAJ_TOPUP_MAP:
+        if fragment in plan_lower:
+            addons[addon] = "Yes"
 
-    # Parse top-up cover lines — content may be inline OR on the next line:
-    #   "Top up Cover 1: Consumables Expenses"  (inline)
-    #   "Top up Cover 1:\nConsumables Expenses" (next line — Bajaj PDF layout)
+    # "Top up Cover N: <cover>" outside the catalogue (inline or on the next line)
     _topup_header = re.compile(r"top[\s\-]*up\s+cover\s*\d*\s*[:.]\s*$", re.I)
     text_lines = full_text.splitlines()
+    in_catalogue = False
     for i, line in enumerate(text_lines):
         stripped = line.strip()
-        # Inline: "Top up Cover N: <content>"
+        if re.search(r"top[\s\-]*up\s+covers?\s+details", stripped, re.I):
+            in_catalogue = True
+            continue
+        if in_catalogue:
+            # Not "For help...": that page footer can fall inside the catalogue.
+            if re.search(r"important\s+notes?", stripped, re.I):
+                in_catalogue = False
+            continue
         m = _BAJAJ_TOPUP_LINE.match(stripped)
         if m:
             cover_text = m.group(1).lower()
-        # Next-line: "Top up Cover N:" followed by content on next line
         elif _topup_header.match(stripped) and i + 1 < len(text_lines):
             cover_text = text_lines[i + 1].strip().lower()
         else:
@@ -1306,7 +1641,21 @@ def _rs_resolve_plan(
 
 # ─── public entry point ───────────────────────────────────────────────────────
 
-def extract_policy_data(path: str) -> dict:
+_FILENAME_BRANDS = [
+    ("icici", "ICICI Lombard"), ("tata", "TATA AIG"), ("bajaj", "Bajaj Allianz"),
+    ("digit", "Go Digit"), ("hdfc", "HDFC ERGO"), ("sbi", "SBI General"),
+    ("royal", "Royal Sundaram"), ("iffco", "IFFCO Tokio"), ("new india", "New India Assurance"),
+    ("newindia", "New India Assurance"), ("zuno", "Zuno"), ("acko", "Acko"), ("akco", "Acko"),
+    ("reliance", "Reliance General"), ("chola", "Chola MS"), ("future", "Future Generali"),
+    ("magma", "Magma HDI"), ("shriram", "Shriram"), ("sompo", "Universal Sompo"),
+    ("national", "National Insurance"), ("oriental", "Oriental Insurance"), ("navi", "Navi"),
+    ("liberty", "Liberty General"), ("indusind", "IndusInd"),
+]
+
+
+def extract_policy_data(path: str, filename: str | None = None) -> dict:
+    """*filename*: the name the user gave the file, used as a last resort to
+    identify the insurer when the PDF only shows it as a logo image."""
     # ── Image file support (PNG, JPG, etc.) ──────────────────────────────────
     ext = _os.path.splitext(path)[1].lower()
     if ext in ('.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif'):
@@ -1315,34 +1664,46 @@ def extract_policy_data(path: str) -> dict:
             raise ValueError("No text extracted from image — check Tesseract is installed.")
         full_text_py = full_text
         plumber      = ""
+        tables       = []
         table_rows   = []
     else:
         full_text_py, lines_py = _pymupdf_lines(path)
-        plumber = _plumber_text(path)
+        with fitz.open(path) as doc_tmp:
+            num_pages = doc_tmp.page_count
 
-        # Full text: use whichever is richer (pdfplumber captures layout text better)
-        full_text = plumber if len(plumber) > len(full_text_py) else full_text_py
-
-        # Lines: ALWAYS use PyMuPDF — pdfplumber layout mode merges table columns
-        # onto one line, causing false Yes/No matches and wrong KV field values.
-        lines = lines_py if lines_py else [l for l in plumber.splitlines() if l.strip()]
-
-        # ── OCR fallback for image-based PDFs ──────────────────────────────
-        doc_tmp = fitz.open(path)
-        num_pages = doc_tmp.page_count
-        doc_tmp.close()
-
-        if _text_is_sparse(full_text, lines, num_pages):
+        # ── OCR for image-based PDFs ───────────────────────────────────────
+        # Decided from PyMuPDF's text: pdfplumber reads the same text layer, so
+        # on a scanned PDF parsing it too only costs time.
+        ocr_text, ocr_lines = "", []
+        if _text_is_sparse(full_text_py, lines_py, num_pages):
             ocr_text, ocr_lines = _ocr_pdf(path)
-            if ocr_text.strip():
-                full_text = ocr_text
-                lines     = ocr_lines
+
+        if ocr_text.strip():
+            full_text, lines, plumber, tables = ocr_text, ocr_lines, "", []
+        else:
+            plumber_path, plumber_tmp = _plumber_readable_copy(path)
+            try:
+                plumber, tables = _plumber_extract(plumber_path) if plumber_path else ("", [])
+            finally:
+                if plumber_tmp:
+                    try:
+                        _os.remove(plumber_tmp)
+                    except OSError:
+                        pass
+
+            # Full text: use whichever is richer (pdfplumber captures layout text better)
+            full_text = plumber if len(plumber) > len(full_text_py) else full_text_py
+
+            # Lines: ALWAYS use PyMuPDF — pdfplumber layout mode merges table columns
+            # onto one line, causing false Yes/No matches and wrong KV field values.
+            lines = lines_py if lines_py else [l for l in plumber.splitlines() if l.strip()]
+        table_rows = [row for table in tables for row in table]
 
         if not full_text.strip():
             raise ValueError("No text extracted — PDF may be scanned/image-only and Tesseract is not installed.")
 
-        table_rows = _plumber_tables(path)
     kv = _build_kv(lines)
+    pairs = _header_row_pairs(tables)
     for row in table_rows:
         # Process every adjacent pair of columns so 4-column layouts
         # (col0=key, col1=val, col2=key, col3=val) are fully captured.
@@ -1353,67 +1714,28 @@ def extract_policy_data(path: str) -> dict:
                 kv.setdefault(label, value)
 
     # ── header fields ─────────────────────────────────────────────────────────
-    vehicle_model = _kv_lookup(kv,
-        "manufacturemodel",                              # ICICI: "Manufacture Model"
-        "makemodel", "makemodelvariant", "vehiclemodel", "makeofvehicle",
-        "vehiclemakemodel", "modeldescription", "vehicledescription",
-        "carmake", "carmodel", "make", "model", "vehicle",
-    ) or "N/A"
-    vehicle_model = re.sub(r"^[^\w]+", "", vehicle_model)
-    # Reject garbled OCR table headers that got picked up as "vehicle" KV values
-    if re.search(r"\bidv\b|cng[\s/]*lpg|total\s+idv|electrical\s+access|premium\b", vehicle_model, re.I):
-        vehicle_model = "N/A"
-
-    insured_name = _kv_lookup(kv,
-        "clientname", "nameofinsured", "insuredname",
-        "policyholder", "proposer", "proposername",
-        "nameofpolicyholder", "customersname", "customername",
-        "nameoftheinsured", "namedinsured", "policyownername",
-        "dearmr", "deardr", "dearms",
-        # ICICI / Bajaj / Zuno field variants
-        "nameofproposer", "proposedinsured", "applicantname",
-        "policyholderName", "insuredfirstname", "customersfullname",
-    ) or "N/A"
-
-    if insured_name and insured_name != "N/A":
-        # Strip trailing noise: dates, known label keywords after the name
-        insured_name = re.sub(
-            r"\s+\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}.*", "", insured_name
-        )
-        insured_name = re.sub(
-            r"\s+(?:quote|issuance|policy|date|valid|expires|period|number|no\.?).*",
-            "", insured_name, flags=re.I,
-        )
-        # If the "name" value is actually the insurer name, discard it
-        if _detect_insurer(insured_name) != "N/A":
-            insured_name = "N/A"
-        # Trim to 60 chars at word boundary
-        elif len(insured_name) > 60:
-            insured_name = insured_name[:60].rsplit(" ", 1)[0]
-
-    # Regex fallback: "Dear Mr./Mrs. Name," or similar greeting in document
-    if insured_name == "N/A":
-        m_name = re.search(
-            r"\bDear\s+(?:Mr\.?|Mrs\.?|Ms\.?|Dr\.?)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,3})",
-            full_text,
-        )
-        if m_name:
-            insured_name = _clean(m_name.group(1))
+    vehicle_model = _find_vehicle_model(pairs, kv, lines)
+    insured_name  = _find_insured_name(kv, pairs, lines, full_text)
 
     registration_number = _find_registration(full_text, kv)
-    expiry_date         = _find_expiry(full_text, kv, lines)
+    expiry_date         = _find_expiring_date(full_text, lines)
     # Pdfplumber sometimes merges words without spaces ("RoyalSundaram"), so
     # always check the PyMuPDF text as a fallback for insurer detection.
     insurer             = _detect_insurer(full_text)
     if insurer == "N/A":
         insurer = _detect_insurer(full_text_py)
     if insurer == "N/A":
-        # Last resort: match known insurer names against the filename itself
-        _fname = _os.path.basename(path).lower()
+        # Last resort: the file name (staff name files "ICICI Quote.pdf" etc.)
+        _fname = (filename or _os.path.basename(path)).lower()
         for _ins_name, _ins_pats in KNOWN_INSURERS:
             if any(re.search(p, _fname, re.I) for p in _ins_pats):
                 insurer = _ins_name
                 break
+        else:
+            for _word, _ins_name in _FILENAME_BRANDS:
+                if _word in _fname:
+                    insurer = _ins_name
+                    break
     plan_coverage       = _detect_plan_coverage(full_text)
 
     # ── IDV — require large value (car IDVs are typically > 1 lakh) ──────────
@@ -1442,7 +1764,7 @@ def extract_policy_data(path: str) -> dict:
     # layout text, not in PyMuPDF lines. Include plumber lines as a fallback search
     # source so the value is found when pymupdf line-search fails.
     plumber_lines = [l.strip() for l in plumber.splitlines() if l.strip()] if plumber else []
-    premium = _find_amount(lines + plumber_lines, table_rows,
+    premium = _find_premium(lines, plumber_lines, table_rows, pairs,
         primary_patterns=[
             r"final\s+premium\s+with\s+road\s+side\s+assistance",  # Tata AIG
             r"total\s+premium\s+payable",

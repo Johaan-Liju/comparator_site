@@ -18,7 +18,7 @@ from openpyxl.drawing.image import Image as XLImage
 
 from extractor import (
     extract_policy_data, CORE_ADDONS, EXTENDED_ADDONS,
-    _pymupdf_lines, _plumber_text, _plumber_tables, _build_kv,
+    _pymupdf_lines, _plumber_extract, _build_kv,
 )
 
 app = Flask(__name__)
@@ -79,6 +79,35 @@ def logout():
     return redirect(url_for("login"))
 
 
+def _is_known(v) -> bool:
+    return bool(v) and str(v).strip().upper() not in ("N/A", "NONE", "")
+
+
+def pick_header(policies: list) -> dict:
+    """The sheet's header (vehicle, owner, expiry) describes the customer, not
+    one quote. Each insurer prints these fields differently and some omit them,
+    so take the best value across all uploaded quotes instead of only the first."""
+    def first_known(key, prefer=None):
+        vals = [p.get(key) for p in policies if _is_known(p.get(key))]
+        if prefer:
+            preferred = [v for v in vals if prefer(v)]
+            if preferred:
+                return preferred[0]
+        return vals[0] if vals else "N/A"
+
+    # Expiry: the date most quotes agree on (one odd quote can't override it).
+    dates = [p.get("policy_expiring_date") for p in policies if _is_known(p.get("policy_expiring_date"))]
+    expiry = max(dates, key=lambda d: (dates.count(d), -dates.index(d))) if dates else "N/A"
+
+    return {
+        "product":              "Motor Insurance",
+        "vehicle_model":        first_known("vehicle_model", prefer=lambda v: len(str(v).split()) >= 2),
+        "policy_expiring_date": expiry,
+        "insured_name":         first_known("insured_name", prefer=lambda v: len(str(v).split()) >= 2),
+        "registration_number":  first_known("registration_number"),
+    }
+
+
 def build_comparison_excel(policies: list, output_path):
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -111,7 +140,7 @@ def build_comparison_excel(policies: list, output_path):
         ws.add_image(logo_img)
         ws.row_dimensions[1].height = 50
 
-    first = policies[0]
+    first = pick_header(policies)
     n     = len(policies)
     last_col = get_column_letter(2 + n)
 
@@ -166,13 +195,6 @@ def build_comparison_excel(policies: list, output_path):
     ]
     addon_rows = CORE_ADDONS + active_extended
 
-    # Collect extra (unknown) add-ons from all policies
-    all_extras: list[str] = []
-    for pol in policies:
-        for e in pol.get("extras", []):
-            if e not in all_extras:
-                all_extras.append(e)
-
     # ── add-on rows ──────────────────────────────────────────────────────────
     for ai, addon in enumerate(addon_rows):
         r = 13 + ai
@@ -185,29 +207,6 @@ def build_comparison_excel(policies: list, output_path):
             c = ws.cell(row=r, column=3+i, value=val)
             c.font = Font(bold=True, color="1F7A1F" if val == "Yes" else "CC0000")
             c.alignment = center; c.border = border
-
-    # ── unrecognised extras section ──────────────────────────────────────────
-    if all_extras:
-        next_r = 13 + len(addon_rows)
-        hdr = ws.cell(row=next_r, column=2, value="OTHER DETECTED FEATURES:")
-        hdr.font = Font(bold=True, color=WHITE)
-        hdr.fill = fill("666666")
-        hdr.alignment = center
-        for col in range(3, 3+n):
-            c = ws.cell(row=next_r, column=col, value="")
-            c.fill = fill("666666"); c.border = border
-
-        for ei, extra in enumerate(all_extras):
-            r = next_r + 1 + ei
-            lb = ws.cell(row=r, column=2, value=extra)
-            lb.font = Font(italic=True, color="555555")
-            lb.alignment = right; lb.border = border
-            for i, pol in enumerate(policies):
-                pol_extras = pol.get("extras", [])
-                val = "Detected" if extra in pol_extras else ""
-                c = ws.cell(row=r, column=3+i, value=val)
-                c.font = Font(italic=True, color="555555")
-                c.alignment = center; c.border = border
 
     # ── column widths / row heights ──────────────────────────────────────────
     ws.column_dimensions["A"].width = 3
@@ -251,7 +250,7 @@ def analyze():
         for i, f in enumerate(files):
             path = _save_upload(f, tmp, i)
             try:
-                policies.append(extract_policy_data(path))
+                policies.append(extract_policy_data(path, filename=f.filename))
             except Exception as e:
                 # Show the user's own file name, not the internal temp path.
                 msg = str(e).replace(os.path.basename(path), f.filename)
@@ -283,10 +282,10 @@ def debug_pdf():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         fpath = _save_upload(f, tmp, 0)
         full_text, lines = _pymupdf_lines(fpath)
-        plumber   = _plumber_text(fpath)
-        tables    = _plumber_tables(fpath)
+        plumber, grouped = _plumber_extract(fpath)
+        tables    = [row for table in grouped for row in table]
         kv        = _build_kv(lines)
-        parsed    = extract_policy_data(fpath)
+        parsed    = extract_policy_data(fpath, filename=f.filename)
         return jsonify({
             "pymupdf_text":  full_text[:8000],
             "plumber_text":  plumber[:4000],
