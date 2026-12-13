@@ -87,17 +87,21 @@ This is useful for diagnosing why a specific field or add-on wasn't detected cor
 
 ## Putting it online
 
-The included `Dockerfile` packages the app with Tesseract and a production server (gunicorn), so it can run on any host that accepts Docker. Steps for [Render](https://render.com):
+The included `Dockerfile` packages the app with Tesseract and a production server (gunicorn), so it can run on any host that accepts Docker. It is hosted on [Railway](https://railway.com):
 
 1. Push this code to a **private** GitHub repository.
-2. On Render: **New → Web Service**, connect GitHub, and pick the repository. Render detects the `Dockerfile` automatically.
-3. Choose an instance type. **Free** works but sleeps after ~15 minutes without visitors (the next visit takes about a minute to wake it up). **Starter** stays on for a small monthly fee.
-4. Under **Environment Variables**, add `APP_PASSWORD` with a strong password. The app refuses to start without it.
-5. Click **Create Web Service**. When the build finishes, share the `https://….onrender.com` link and the password with the office.
+2. On Railway: **New Project → Deploy from GitHub repo**, and pick the repository. Railway detects the `Dockerfile` automatically.
+3. In the service's **Variables** tab, add `APP_PASSWORD` with a strong password (mark it **sealed** so it can't be read back). The app refuses to start without it. Click **Deploy** to apply.
+4. **Settings → Networking → Generate Domain**. Share the `https://….up.railway.app` link and the password with the office.
+5. Optional but recommended: **Settings → Healthcheck Path** = `/login`. A broken deploy is then rejected and the previous version keeps running.
+
+Plan: **Hobby** keeps the app always on. The **Free** plan has 512 MB of memory (enough for normal sets of quotes, not for several long policy documents in one upload) and sleeps when idle, so the first visit afterwards can fail or be slow.
+
+Do not use Vercel for this app: it has no Tesseract (scanned PDFs such as most ICICI quotes fail) and caps uploads at 4.5 MB.
 
 After that:
-- **Updating the app:** push to GitHub and Render redeploys automatically.
-- **Changing the password:** edit `APP_PASSWORD` on Render. Everyone is logged out and must use the new one.
+- **Updating the app:** push to GitHub and Railway redeploys automatically.
+- **Changing the password:** edit `APP_PASSWORD` on Railway and click **Deploy**. Everyone is logged out and must use the new one.
 - **Staying logged in:** a login lasts 30 days per browser, or until **Log out** is clicked.
 
 ### Privacy

@@ -20,8 +20,8 @@ def test_no_insurer():
 
 def test_registration_rejects_dates():
     assert _VEH_REG.search("ON 01-OCT-2022") is None
-    assert _VEH_REG.search("Reg No: KA 05 NF 5229").group(1) == "KA 05 NF 5229"
-    assert _VEH_REG.search("KA01MY9972").group(1) == "KA01MY9972"
+    assert _VEH_REG.search("Reg No: MH 12 AB 3456").group(1) == "MH 12 AB 3456"
+    assert _VEH_REG.search("DL01XY7890").group(1) == "DL01XY7890"
 
 
 def test_wrapped_label_is_not_taken_as_the_value():
