@@ -269,7 +269,7 @@ ADDON_TERMS: dict[str, list[str]] = {
     "IMT 23": [
         "imt 23", "imt23",
         "repair of glass rubber plastic",
-        "repair of glass.*plastic",
+        "repair of glass, rubber & plastic",                       # TATA AIG (TA08)
         "repair of glass fibre plastic rubber parts",
         "glass fibre plastic rubber cover",
         "lamps tyres tubes",
@@ -418,6 +418,21 @@ ADDON_TERMS: dict[str, list[str]] = {
     "Pay As You Drive": [
         "pay as you drive", "payd cover", "limit sure-pay as you drive",
         "kilometer based cover", "usage based cover",
+    ],
+
+    "Misfuel Cover": [
+        "misfuel", "misfuelling", "misfueling", "mis fuel", "mis fuelling", "wrong fuel",   # TATA AIG (TA24)
+    ],
+
+    # ICICI's own add-on (repair-quality warranty + alternate travel); no standard equivalent
+    "Smart Saver (ICICI)": [
+        "smart saver",
+    ],
+
+    # ICICI's assistance bundle (legal, medical, travel, lost documents, some roadside);
+    # not the same as the plain Road Side Assistance row
+    "IL Smart Assist (ICICI)": [
+        "il smart assist", "ilsmartassist",
     ],
 }
 
@@ -1240,7 +1255,8 @@ def _find_premium(lines, plumber_lines, table_rows, pairs,
 # ─── add-on section isolation ─────────────────────────────────────────────────
 
 _SECTION_START = re.compile(
-    r"(?:"
+    # Not "Total Premium with Addon": ICICI prints that total after the add-on list.
+    r"(?<!with\s)(?:"
     # Standard headers
     r"add[\s\-]*on[s]?\s*(?:opted|covered|selected|availed|details?|list|schedule|covers?|premium)?|"
     r"optional\s+(?:covers?|benefits?)|"

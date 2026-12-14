@@ -1,5 +1,5 @@
 """Run with:  python -m pytest test_extractor.py   (or: python test_extractor.py)"""
-from extractor import _detect_insurer, _VEH_REG, _next_line_value
+from extractor import _detect_insurer, _VEH_REG, _next_line_value, _detect_addons, _SECTION_START
 
 
 def test_previous_insurer_does_not_steal_the_label():
@@ -29,6 +29,23 @@ def test_wrapped_label_is_not_taken_as_the_value():
     lines = ["Make", "MERCEDES-BENZ", "Model/Vehicle Variant (Sub-", "Type)", "GLE/300 d 4Matic"]
     assert _next_line_value(lines, r"model\s*/?\s*vehicle\s+variant.*") == "GLE/300 d 4Matic"
     assert _next_line_value(lines, r"make") == "MERCEDES-BENZ"
+
+
+def test_tata_addon_wording():
+    text = ("Section - I ADD ON COVERS(C)\nAdd : Repair of Glass, Rubber & Plastic Parts (TA08)\n"
+            "₹ 0\nAdd : Misfuelling (TA24)\n₹ 85.00\n")
+    addons, _ = _detect_addons(text, text.splitlines(), [])
+    assert addons["IMT 23"] == "Yes" and addons["Misfuel Cover"] == "Yes"
+
+
+def test_icici_smart_saver_and_total_with_addon():
+    # ICICI prints "Total Premium with Addon" after the add-ons; it must not start the add-on section.
+    assert not _SECTION_START.search("Total Premium with Addon")
+    text = ("EME Cover\n₹ 299\nILSmartAssist - Prime\n₹ 499\nSmart Saver Plus\n₹ 100\n"
+            "Total Premium with Addon\n₹ 5845\n")
+    addons, _ = _detect_addons(text, text.splitlines(), [])
+    assert addons["Smart Saver (ICICI)"] == "Yes" and addons["Emergency Medical Expenses"] == "Yes"
+    assert addons["IL Smart Assist (ICICI)"] == "Yes" and addons["Road Side Assistance"] == "No"
 
 
 if __name__ == "__main__":
